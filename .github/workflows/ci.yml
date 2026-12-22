@@ -80,6 +80,11 @@ jobs:
       - name: Add gitleaks to PATH
         run: echo "$HOME/.local/gitleaks" >> "$GITHUB_PATH"
 
+      - name: Install BlueZ/D-Bus development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
       - name: Run strict security check
         run: |
           cd dtn-postmaster/dtnpm-cla-cscl-bluetooth
