@@ -4,7 +4,7 @@ Bluetooth RFCOMM/SPP Convergence Layer Adapter (CLA) implementing CSCL-02 (`draf
 
 ## Features
 
-- Symmetric COBS-framed CSCL-02 session state machine via [`dtnpm-cscl`](../dtnpm-cscl) (`FRAME_HELLO`, `FRAME_DATA`/`FRAME_ACK`, `FRAME_PING`/`FRAME_PONG`, `FRAME_BACKPRESSURE`).
+- Symmetric COBS-framed CSCL-02 session state machine via [`dtnpm-cscl`](https://github.com/DTN-Postmaster/dtnpm-cscl) (`FRAME_HELLO`, `FRAME_DATA`/`FRAME_ACK`, `FRAME_PING`/`FRAME_PONG`, `FRAME_BACKPRESSURE`).
 - BlueZ SPP (`00001101-0000-1000-8000-00805f9b34fb`) RFCOMM listener and on-demand peer dialer via `bluer`.
 - Fail-closed Bluetooth pairing authentication (`require-authentication = true` by default).
 - Bounded session limits (`max-sessions`), non-blocking actor loop, and exponential backoff with jitter on failed dials.
