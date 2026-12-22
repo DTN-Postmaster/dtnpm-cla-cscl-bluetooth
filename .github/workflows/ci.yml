@@ -94,5 +94,6 @@ jobs:
         run: |
           cd dtn-postmaster/dtnpm-cla-cscl-bluetooth
           cargo fmt --all -- --check
-          cargo clippy --workspace --lib -- -D warnings -D clippy::unwrap_used -D clippy::panic
+          cargo clippy --workspace --lib -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+          cargo clippy --workspace --tests -- -D warnings
           cargo test --workspace --all-targets
