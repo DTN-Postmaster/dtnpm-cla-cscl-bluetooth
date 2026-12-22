@@ -1,0 +1,34 @@
+# Example `dtnpm` configuration snippet for `dtnpm-cla-cscl-bluetooth`
+
+callsign = "N0CALL"
+node-id = "dtn://n0call/"
+
+[[clas]]
+name = "bt0"
+type = "cscl-bluetooth"
+enabled = true
+listen = true
+require-authentication = true
+spp-uuid = "00001101-0000-1000-8000-00805f9b34fb"
+service-name = "DtnPostmaster"
+connect-timeout = "30s"
+session-idle-close = "25s"
+max-sessions = 16
+
+[clas.cscl]
+local-mru = 16384
+ack-enabled = true
+ack-rto = "15s"
+ack-max-retries = 3
+keepalive-idle = "15s"
+keepalive-max-retries = 3
+
+[[clas.peers]]
+mac = "04:29:2E:CF:DF:B4"
+node-id = "dtn://phone/"
+enabled = true
+
+[[routes]]
+pattern = "dtn://phone/**"
+cla = "bt0"
+next-hop = "dtn://phone/"

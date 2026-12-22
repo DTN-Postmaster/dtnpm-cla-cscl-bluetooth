@@ -1,0 +1,35 @@
+[package]
+name = "dtnpm-cla-cscl-bluetooth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Bluetooth RFCOMM/SPP CSCL-02 Convergence Layer Adapter for DTN Postmaster"
+keywords = ["dtn", "bpv7", "cla", "bluetooth", "cscl"]
+
+[lib]
+name = "dtnpm_cla_cscl_bluetooth"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "hardy-bpa/serde", "hardy-bpv7/serde", "dtnpm-cscl/serde"]
+
+[dependencies]
+bluer = { version = "0.17", features = ["rfcomm", "bluetoothd"] }
+bytes = "1"
+dtnpm-core = { version = "0.2", path = "../dtnpm-core", default-features = false }
+dtnpm-cscl = { version = "0.1", path = "../dtnpm-cscl" }
+futures = "0.3"
+hardy-async = { version = "0.2", path = "../../hardy/async" }
+hardy-bpa = { version = "0.2", path = "../../hardy/bpa", default-features = false, features = ["tokio"] }
+hardy-bpv7 = { version = "0.6", path = "../../hardy/bpv7" }
+serde = { version = "1", features = ["derive"], optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "sync", "time", "rt", "io-util"] }
+tracing = { version = "0.1", default-features = false }
+uuid = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util"] }
