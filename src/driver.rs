@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -129,6 +129,8 @@ struct PeerSessionHandler {
     cmd_tx: mpsc::Sender<DriverCommand>,
     peer_nodes: Arc<RwLock<HashMap<String, NodeId>>>,
     static_peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
+    pinned_node_id: Option<NodeId>,
+    hello_locked: AtomicBool,
 }
 
 impl CsclSessionHandler for PeerSessionHandler {
@@ -165,30 +167,76 @@ impl CsclSessionHandler for PeerSessionHandler {
                 peer_mru,
                 "Received Bluetooth CSCL FRAME_HELLO"
             );
+            let static_pinned = self
+                .static_peers
+                .read()
+                .await
+                .get(&self.mac)
+                .and_then(|entry| entry.node_id.clone());
+            let pinned_node_id = static_pinned.or_else(|| self.pinned_node_id.clone());
+            let already_locked = self.hello_locked.swap(true, Ordering::AcqRel);
+
             if let Some(eid_str) = node_eid {
-                match eid_str.parse::<NodeId>() {
-                    Ok(nid) => {
-                        self.peer_nodes
-                            .write()
-                            .await
-                            .insert(self.mac.clone(), nid.clone());
+                let nid = match eid_str.parse::<NodeId>() {
+                    Ok(nid) => nid,
+                    Err(e) => {
+                        warn!(peer_mac = %self.mac, "Ignoring invalid Node EID '{eid_str}' in FRAME_HELLO: {e}");
+                        return;
+                    }
+                };
+                if let Some(ref pinned) = pinned_node_id {
+                    if nid != *pinned {
+                        warn!(
+                            peer_mac = %self.mac,
+                            pinned = %pinned,
+                            claimed = %nid,
+                            "Rejecting Bluetooth CSCL FRAME_HELLO NodeId mismatch for pinned peer"
+                        );
+                        return;
+                    }
+                    self.peer_nodes
+                        .write()
+                        .await
+                        .insert(self.mac.clone(), pinned.clone());
+                    if !already_locked {
                         let cla_addr = mac_to_cla_address(&self.mac);
                         let _ = self
                             .sink
-                            .add_peer(cla_addr, std::slice::from_ref(&nid))
+                            .add_peer(cla_addr, std::slice::from_ref(pinned))
                             .await;
                     }
-                    Err(e) => {
-                        warn!(peer_mac = %self.mac, "Ignoring invalid Node EID '{eid_str}' in FRAME_HELLO: {e}");
-                    }
+                    return;
                 }
-            } else if let Some(static_entry) = self.static_peers.read().await.get(&self.mac)
-                && let Some(ref nid) = static_entry.node_id
-            {
+                if already_locked {
+                    let current = self.peer_nodes.read().await.get(&self.mac).cloned();
+                    if current.as_ref() != Some(&nid) {
+                        warn!(
+                            peer_mac = %self.mac,
+                            current = ?current,
+                            claimed = %nid,
+                            "Rejecting NodeId change in subsequent Bluetooth CSCL FRAME_HELLO"
+                        );
+                    }
+                    return;
+                }
+                self.peer_nodes
+                    .write()
+                    .await
+                    .insert(self.mac.clone(), nid.clone());
                 let cla_addr = mac_to_cla_address(&self.mac);
                 let _ = self
                     .sink
-                    .add_peer(cla_addr, std::slice::from_ref(nid))
+                    .add_peer(cla_addr, std::slice::from_ref(&nid))
+                    .await;
+            } else if !already_locked && let Some(ref pinned) = pinned_node_id {
+                self.peer_nodes
+                    .write()
+                    .await
+                    .insert(self.mac.clone(), pinned.clone());
+                let cla_addr = mac_to_cla_address(&self.mac);
+                let _ = self
+                    .sink
+                    .add_peer(cla_addr, std::slice::from_ref(pinned))
                     .await;
             }
         })
@@ -411,6 +459,24 @@ impl Driver {
             debug!(peer_mac = %mac, "Rejecting inbound Bluetooth connection (CLA paused/disabled)");
             return;
         }
+        {
+            let static_guard = self.static_peers.read().await;
+            if let Some(entry) = static_guard.get(&mac) {
+                if !entry.enabled {
+                    warn!(
+                        peer_mac = %mac,
+                        "Rejecting inbound Bluetooth connection from disabled static peer"
+                    );
+                    return;
+                }
+            } else if !static_guard.is_empty() && !self.config.allow_unknown_peers {
+                warn!(
+                    peer_mac = %mac,
+                    "Rejecting inbound Bluetooth connection from unknown peer (set allow_unknown_peers=true to permit)"
+                );
+                return;
+            }
+        }
         let max_sessions = self.config.effective_max_sessions();
         if !self.sessions.contains_key(&mac) && self.sessions.len() >= max_sessions {
             warn!(
@@ -458,6 +524,8 @@ impl Driver {
             cmd_tx: self.cmd_tx.clone(),
             peer_nodes: Arc::clone(&self.peer_nodes),
             static_peers: Arc::clone(&self.static_peers),
+            pinned_node_id: node_id.clone(),
+            hello_locked: AtomicBool::new(false),
         });
 
         let session = CsclSession::start(stream, sess_cfg, handler);
@@ -581,6 +649,16 @@ impl Driver {
                     return true;
                 }
                 let norm = normalize_mac(&mac);
+                if self
+                    .static_peers
+                    .read()
+                    .await
+                    .get(&norm)
+                    .is_some_and(|e| !e.enabled)
+                {
+                    let _ = reply.send(Err(Error::PausedOrDisabled));
+                    return true;
+                }
                 if let Some(existing) = self.sessions.get(&norm)
                     && existing.session.is_active()
                 {
@@ -638,6 +716,16 @@ impl Driver {
                     return true;
                 }
                 let norm = normalize_mac(&mac);
+                if self
+                    .static_peers
+                    .read()
+                    .await
+                    .get(&norm)
+                    .is_some_and(|e| !e.enabled)
+                {
+                    let _ = reply.send(Ok(ForwardBundleResult::NoNeighbour));
+                    return true;
+                }
                 if let Some(existing) = self.sessions.get(&norm)
                     && existing.session.is_active()
                 {
@@ -1008,5 +1096,108 @@ mod tests {
         }
         assert_eq!(driver.backoffs.len(), 8);
         assert!(driver.dial_locks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_on_peer_hello_enforces_static_pin_and_locks_after_first_hello() {
+        struct RecordingSink {
+            added: std::sync::Mutex<Vec<(ClaAddress, Vec<NodeId>)>>,
+        }
+        #[async_trait]
+        impl Sink for RecordingSink {
+            async fn unregister(&self) {}
+            async fn dispatch(
+                &self,
+                _peer: Option<&NodeId>,
+                _peer_addr: Option<&ClaAddress>,
+                _bundle: &mut dyn Receiver<Segment>,
+            ) -> BpaResult<Acceptance> {
+                Ok(Acceptance::Accepted)
+            }
+            async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> BpaResult<bool> {
+                self.added
+                    .lock()
+                    .unwrap()
+                    .push((cla_addr, node_ids.to_vec()));
+                Ok(true)
+            }
+            async fn remove_peer(&self, _cla_addr: &ClaAddress) -> BpaResult<bool> {
+                Ok(true)
+            }
+            async fn transfer_outcome(
+                &self,
+                _bundle_id: &Id,
+                _outcome: TransferOutcome,
+            ) -> BpaResult<()> {
+                Ok(())
+            }
+        }
+
+        let phone_nid: NodeId = "dtn://phone/".parse().expect("valid eid");
+        let gateway_nid: NodeId = "dtn://gateway/".parse().expect("valid eid");
+        let mac = "AA:BB:CC:DD:EE:10".to_string();
+
+        // 1. Pinned static peer rejects mismatched FRAME_HELLO
+        let sink = Arc::new(RecordingSink {
+            added: std::sync::Mutex::new(Vec::new()),
+        });
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let peer_nodes = Arc::new(RwLock::new(HashMap::from([(
+            mac.clone(),
+            phone_nid.clone(),
+        )])));
+        let static_peers = Arc::new(RwLock::new(HashMap::from([(
+            mac.clone(),
+            PeerEntry {
+                mac: mac.clone(),
+                node_id: Some(phone_nid.clone()),
+                enabled: true,
+            },
+        )])));
+        let handler = PeerSessionHandler {
+            mac: mac.clone(),
+            session_id: 1,
+            sink: Arc::clone(&sink) as Arc<dyn Sink>,
+            cmd_tx: cmd_tx.clone(),
+            peer_nodes: Arc::clone(&peer_nodes),
+            static_peers,
+            pinned_node_id: None,
+            hello_locked: AtomicBool::new(false),
+        };
+        handler
+            .on_peer_hello(Some("dtn://gateway/".to_string()), 2048)
+            .await;
+        assert_eq!(peer_nodes.read().await.get(&mac), Some(&phone_nid));
+        assert!(sink.added.lock().unwrap().is_empty());
+
+        // 2. Unpinned dynamic peer locks NodeId after first FRAME_HELLO
+        let dyn_mac = "AA:BB:CC:DD:EE:20".to_string();
+        let dyn_sink = Arc::new(RecordingSink {
+            added: std::sync::Mutex::new(Vec::new()),
+        });
+        let dyn_peer_nodes = Arc::new(RwLock::new(HashMap::new()));
+        let dyn_handler = PeerSessionHandler {
+            mac: dyn_mac.clone(),
+            session_id: 2,
+            sink: Arc::clone(&dyn_sink) as Arc<dyn Sink>,
+            cmd_tx,
+            peer_nodes: Arc::clone(&dyn_peer_nodes),
+            static_peers: Arc::new(RwLock::new(HashMap::new())),
+            pinned_node_id: None,
+            hello_locked: AtomicBool::new(false),
+        };
+        dyn_handler
+            .on_peer_hello(Some("dtn://phone/".to_string()), 2048)
+            .await;
+        assert_eq!(dyn_peer_nodes.read().await.get(&dyn_mac), Some(&phone_nid));
+        assert_eq!(dyn_sink.added.lock().unwrap().len(), 1);
+
+        // Second FRAME_HELLO attempting to switch to dtn://gateway/ must be ignored
+        dyn_handler
+            .on_peer_hello(Some("dtn://gateway/".to_string()), 2048)
+            .await;
+        assert_eq!(dyn_peer_nodes.read().await.get(&dyn_mac), Some(&phone_nid));
+        let added = dyn_sink.added.lock().unwrap();
+        assert!(!added.iter().any(|(_, nids)| nids.contains(&gateway_nid)));
     }
 }

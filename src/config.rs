@@ -124,7 +124,7 @@ pub struct PeerEntry {
     #[cfg_attr(feature = "serde", serde(default))]
     pub node_id: Option<NodeId>,
 
-    /// Whether this peer is enabled for outbound dials (default: true).
+    /// Whether this peer is enabled for inbound and outbound connections (default: true).
     #[cfg_attr(feature = "serde", serde(default = "default_true"))]
     pub enabled: bool,
 }
@@ -155,6 +155,13 @@ pub struct Config {
     /// Require Bluetooth link-layer authentication/pairing (default: true).
     #[cfg_attr(feature = "serde", serde(default = "default_true"))]
     pub require_authentication: bool,
+
+    /// Allow inbound RFCOMM connections from MAC addresses not listed in [`Self::peers`]
+    /// (default: `false` when static peers are configured).
+    ///
+    /// Static peers explicitly marked `enabled: false` are always rejected regardless of this setting.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub allow_unknown_peers: bool,
 
     /// Local BPv7 Node EID URI advertised in `FRAME_HELLO`.
     pub local_node_id: Option<String>,
@@ -207,6 +214,7 @@ impl Default for Config {
             service_name: default_service_name(),
             listen: true,
             require_authentication: true,
+            allow_unknown_peers: false,
             local_node_id: None,
             connect_timeout: default_connect_timeout(),
             session_idle_close: default_session_idle_close(),
