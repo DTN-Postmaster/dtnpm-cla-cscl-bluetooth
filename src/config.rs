@@ -65,12 +65,22 @@ pub fn cla_address_to_mac(addr: &ClaAddress) -> Option<String> {
 /// Default maximum concurrent RFCOMM sessions.
 pub const DEFAULT_MAX_SESSIONS: usize = 16;
 
+/// Default maximum outbound bundle forwards queued per peer while an RFCOMM dial is in flight.
+pub const DEFAULT_MAX_PENDING_FORWARDS_PER_DIAL: usize = 32;
+
+/// Default maximum concurrent connect waiters coalesced per in-flight RFCOMM dial.
+pub const DEFAULT_MAX_CONNECT_WAITERS_PER_DIAL: usize = 16;
+
 fn default_spp_uuid() -> String {
     DEFAULT_SPP_UUID.to_string()
 }
 
 fn default_max_sessions() -> usize {
     DEFAULT_MAX_SESSIONS
+}
+
+fn default_max_pending_forwards_per_dial() -> usize {
+    DEFAULT_MAX_PENDING_FORWARDS_PER_DIAL
 }
 
 fn default_service_name() -> String {
@@ -173,6 +183,13 @@ pub struct Config {
     #[cfg_attr(feature = "serde", serde(default = "default_max_sessions"))]
     pub max_sessions: usize,
 
+    /// Maximum outbound forwards queued per peer while an RFCOMM dial is in flight (default: 32).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_max_pending_forwards_per_dial")
+    )]
+    pub max_pending_forwards_per_dial: usize,
+
     /// CSCL-02 framing and ARQ settings.
     #[cfg_attr(feature = "serde", serde(default = "default_bt_cscl_config"))]
     pub cscl: CsclConfig,
@@ -194,6 +211,7 @@ impl Default for Config {
             connect_timeout: default_connect_timeout(),
             session_idle_close: default_session_idle_close(),
             max_sessions: default_max_sessions(),
+            max_pending_forwards_per_dial: default_max_pending_forwards_per_dial(),
             cscl: default_bt_cscl_config(),
             peers: Vec::new(),
         }
@@ -208,6 +226,16 @@ impl Config {
             1
         } else {
             self.max_sessions
+        }
+    }
+
+    /// Returns the effective maximum pending forwards queued per in-flight dial (clamped to `>= 1`).
+    #[must_use]
+    pub const fn effective_max_pending_forwards_per_dial(&self) -> usize {
+        if self.max_pending_forwards_per_dial == 0 {
+            1
+        } else {
+            self.max_pending_forwards_per_dial
         }
     }
 
