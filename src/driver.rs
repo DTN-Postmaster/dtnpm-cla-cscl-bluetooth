@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dtnpm_core::backoff::{BackoffConfig, ExponentialBackoff};
+use dtnpm_core::bounded::BoundedVecDeque;
 use dtnpm_cscl::session::BoxFuture;
 use dtnpm_cscl::{CsclSession, CsclSessionConfig, CsclSessionHandler};
 use hardy_async::TaskPool;
@@ -15,7 +16,9 @@ use hardy_bpv7::eid::NodeId;
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, PeerEntry, mac_to_cla_address, normalize_mac};
+use crate::config::{
+    Config, DEFAULT_MAX_CONNECT_WAITERS_PER_DIAL, PeerEntry, mac_to_cla_address, normalize_mac,
+};
 use crate::error::{Error, Result};
 use crate::transport::{BluetoothTransport, BtBoxStream, InboundConnection};
 
@@ -115,8 +118,8 @@ type DialLocksMap = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 
 struct InFlightDial {
     generation: u64,
-    connect_waiters: Vec<oneshot::Sender<Result<()>>>,
-    pending_forwards: Vec<(Bytes, oneshot::Sender<Result<ForwardBundleResult>>)>,
+    connect_waiters: BoundedVecDeque<oneshot::Sender<Result<()>>>,
+    pending_forwards: BoundedVecDeque<(Bytes, oneshot::Sender<Result<ForwardBundleResult>>)>,
 }
 
 struct PeerSessionHandler {
@@ -126,6 +129,8 @@ struct PeerSessionHandler {
     cmd_tx: mpsc::Sender<DriverCommand>,
     peer_nodes: Arc<RwLock<HashMap<String, NodeId>>>,
     static_peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
+    pinned_node_id: Option<NodeId>,
+    hello_locked: AtomicBool,
 }
 
 impl CsclSessionHandler for PeerSessionHandler {
@@ -162,30 +167,76 @@ impl CsclSessionHandler for PeerSessionHandler {
                 peer_mru,
                 "Received Bluetooth CSCL FRAME_HELLO"
             );
+            let static_pinned = self
+                .static_peers
+                .read()
+                .await
+                .get(&self.mac)
+                .and_then(|entry| entry.node_id.clone());
+            let pinned_node_id = static_pinned.or_else(|| self.pinned_node_id.clone());
+            let already_locked = self.hello_locked.swap(true, Ordering::AcqRel);
+
             if let Some(eid_str) = node_eid {
-                match eid_str.parse::<NodeId>() {
-                    Ok(nid) => {
-                        self.peer_nodes
-                            .write()
-                            .await
-                            .insert(self.mac.clone(), nid.clone());
+                let nid = match eid_str.parse::<NodeId>() {
+                    Ok(nid) => nid,
+                    Err(e) => {
+                        warn!(peer_mac = %self.mac, "Ignoring invalid Node EID '{eid_str}' in FRAME_HELLO: {e}");
+                        return;
+                    }
+                };
+                if let Some(ref pinned) = pinned_node_id {
+                    if nid != *pinned {
+                        warn!(
+                            peer_mac = %self.mac,
+                            pinned = %pinned,
+                            claimed = %nid,
+                            "Rejecting Bluetooth CSCL FRAME_HELLO NodeId mismatch for pinned peer"
+                        );
+                        return;
+                    }
+                    self.peer_nodes
+                        .write()
+                        .await
+                        .insert(self.mac.clone(), pinned.clone());
+                    if !already_locked {
                         let cla_addr = mac_to_cla_address(&self.mac);
                         let _ = self
                             .sink
-                            .add_peer(cla_addr, std::slice::from_ref(&nid))
+                            .add_peer(cla_addr, std::slice::from_ref(pinned))
                             .await;
                     }
-                    Err(e) => {
-                        warn!(peer_mac = %self.mac, "Ignoring invalid Node EID '{eid_str}' in FRAME_HELLO: {e}");
-                    }
+                    return;
                 }
-            } else if let Some(static_entry) = self.static_peers.read().await.get(&self.mac)
-                && let Some(ref nid) = static_entry.node_id
-            {
+                if already_locked {
+                    let current = self.peer_nodes.read().await.get(&self.mac).cloned();
+                    if current.as_ref() != Some(&nid) {
+                        warn!(
+                            peer_mac = %self.mac,
+                            current = ?current,
+                            claimed = %nid,
+                            "Rejecting NodeId change in subsequent Bluetooth CSCL FRAME_HELLO"
+                        );
+                    }
+                    return;
+                }
+                self.peer_nodes
+                    .write()
+                    .await
+                    .insert(self.mac.clone(), nid.clone());
                 let cla_addr = mac_to_cla_address(&self.mac);
                 let _ = self
                     .sink
-                    .add_peer(cla_addr, std::slice::from_ref(nid))
+                    .add_peer(cla_addr, std::slice::from_ref(&nid))
+                    .await;
+            } else if !already_locked && let Some(ref pinned) = pinned_node_id {
+                self.peer_nodes
+                    .write()
+                    .await
+                    .insert(self.mac.clone(), pinned.clone());
+                let cla_addr = mac_to_cla_address(&self.mac);
+                let _ = self
+                    .sink
+                    .add_peer(cla_addr, std::slice::from_ref(pinned))
                     .await;
             }
         })
@@ -332,11 +383,11 @@ impl Driver {
     fn cancel_in_flight_dials(&mut self) {
         self.dial_generation.fetch_add(1, Ordering::AcqRel);
         self.dial_cancel_notify.notify_waiters();
-        for (_, dial) in self.in_flight_dials.drain() {
-            for w in dial.connect_waiters {
+        for (_, mut dial) in self.in_flight_dials.drain() {
+            for w in dial.connect_waiters.drain(..) {
                 let _ = w.send(Err(Error::PausedOrDisabled));
             }
-            for (_, w) in dial.pending_forwards {
+            for (_, w) in dial.pending_forwards.drain(..) {
                 let _ = w.send(Ok(ForwardBundleResult::NoNeighbour));
             }
         }
@@ -408,6 +459,24 @@ impl Driver {
             debug!(peer_mac = %mac, "Rejecting inbound Bluetooth connection (CLA paused/disabled)");
             return;
         }
+        {
+            let static_guard = self.static_peers.read().await;
+            if let Some(entry) = static_guard.get(&mac) {
+                if !entry.enabled {
+                    warn!(
+                        peer_mac = %mac,
+                        "Rejecting inbound Bluetooth connection from disabled static peer"
+                    );
+                    return;
+                }
+            } else if !static_guard.is_empty() && !self.config.allow_unknown_peers {
+                warn!(
+                    peer_mac = %mac,
+                    "Rejecting inbound Bluetooth connection from unknown peer (set allow_unknown_peers=true to permit)"
+                );
+                return;
+            }
+        }
         let max_sessions = self.config.effective_max_sessions();
         if !self.sessions.contains_key(&mac) && self.sessions.len() >= max_sessions {
             warn!(
@@ -455,6 +524,8 @@ impl Driver {
             cmd_tx: self.cmd_tx.clone(),
             peer_nodes: Arc::clone(&self.peer_nodes),
             static_peers: Arc::clone(&self.static_peers),
+            pinned_node_id: node_id.clone(),
+            hello_locked: AtomicBool::new(false),
         });
 
         let session = CsclSession::start(stream, sess_cfg, handler);
@@ -498,8 +569,10 @@ impl Driver {
             norm.clone(),
             InFlightDial {
                 generation,
-                connect_waiters: Vec::new(),
-                pending_forwards: Vec::new(),
+                connect_waiters: BoundedVecDeque::new(DEFAULT_MAX_CONNECT_WAITERS_PER_DIAL),
+                pending_forwards: BoundedVecDeque::new(
+                    self.config.effective_max_pending_forwards_per_dial(),
+                ),
             },
         );
 
@@ -576,6 +649,16 @@ impl Driver {
                     return true;
                 }
                 let norm = normalize_mac(&mac);
+                if self
+                    .static_peers
+                    .read()
+                    .await
+                    .get(&norm)
+                    .is_some_and(|e| !e.enabled)
+                {
+                    let _ = reply.send(Err(Error::PausedOrDisabled));
+                    return true;
+                }
                 if let Some(existing) = self.sessions.get(&norm)
                     && existing.session.is_active()
                 {
@@ -604,7 +687,18 @@ impl Driver {
                     self.start_background_dial(&norm, node_id);
                 }
                 if let Some(dial) = self.in_flight_dials.get_mut(&norm) {
-                    dial.connect_waiters.push(reply);
+                    if dial.connect_waiters.len() >= dial.connect_waiters.capacity() {
+                        warn!(
+                            peer_mac = %norm,
+                            cap = dial.connect_waiters.capacity(),
+                            "Pending connect waiter queue full during Bluetooth dial"
+                        );
+                        let _ = reply.send(Err(Error::Bluetooth(
+                            "too many concurrent connect waiters for peer".to_string(),
+                        )));
+                    } else {
+                        let _ = dial.connect_waiters.push_back_or_drop(reply);
+                    }
                 }
             }
             DriverCommand::DisconnectPeer { mac, reply } => {
@@ -622,6 +716,16 @@ impl Driver {
                     return true;
                 }
                 let norm = normalize_mac(&mac);
+                if self
+                    .static_peers
+                    .read()
+                    .await
+                    .get(&norm)
+                    .is_some_and(|e| !e.enabled)
+                {
+                    let _ = reply.send(Ok(ForwardBundleResult::NoNeighbour));
+                    return true;
+                }
                 if let Some(existing) = self.sessions.get(&norm)
                     && existing.session.is_active()
                 {
@@ -653,7 +757,16 @@ impl Driver {
                     self.start_background_dial(&norm, None);
                 }
                 if let Some(dial) = self.in_flight_dials.get_mut(&norm) {
-                    dial.pending_forwards.push((data, reply));
+                    if dial.pending_forwards.len() >= dial.pending_forwards.capacity() {
+                        warn!(
+                            peer_mac = %norm,
+                            cap = dial.pending_forwards.capacity(),
+                            "Pending forward queue full during Bluetooth dial; returning NoNeighbour"
+                        );
+                        let _ = reply.send(Ok(ForwardBundleResult::NoNeighbour));
+                    } else {
+                        let _ = dial.pending_forwards.push_back_or_drop((data, reply));
+                    }
                 }
             }
             DriverCommand::DialFinished {
@@ -666,19 +779,24 @@ impl Driver {
                 let mut pending_forwards = Vec::new();
                 if let Some(mut tracked) = self.in_flight_dials.remove(&mac) {
                     if tracked.generation == generation {
-                        connect_waiters.append(&mut tracked.connect_waiters);
-                        pending_forwards.append(&mut tracked.pending_forwards);
+                        connect_waiters.extend(tracked.connect_waiters.drain(..));
+                        pending_forwards.extend(tracked.pending_forwards.drain(..));
                     } else {
-                        for w in tracked.connect_waiters {
+                        for w in tracked.connect_waiters.drain(..) {
                             let _ = w.send(Err(Error::PausedOrDisabled));
                         }
-                        for (_, w) in tracked.pending_forwards {
+                        for (_, w) in tracked.pending_forwards.drain(..) {
                             let _ = w.send(Ok(ForwardBundleResult::NoNeighbour));
                         }
                     }
                 }
                 if generation != self.dial_generation.load(Ordering::Acquire) || self.is_silenced()
                 {
+                    if !self.sessions.contains_key(&mac)
+                        && !self.static_peers.read().await.contains_key(&mac)
+                    {
+                        self.dial_locks.lock().await.remove(&mac);
+                    }
                     for w in connect_waiters {
                         let _ = w.send(Err(Error::PausedOrDisabled));
                     }
@@ -692,6 +810,9 @@ impl Driver {
                         let max_sessions = self.config.effective_max_sessions();
                         if !self.sessions.contains_key(&mac) && self.sessions.len() >= max_sessions
                         {
+                            if !self.static_peers.read().await.contains_key(&mac) {
+                                self.dial_locks.lock().await.remove(&mac);
+                            }
                             for w in connect_waiters {
                                 let _ = w.send(Err(Error::MaxSessionsReached(max_sessions)));
                             }
@@ -723,12 +844,38 @@ impl Driver {
                         let is_static = self.static_peers.read().await.contains_key(&mac);
                         if !is_static {
                             self.dial_locks.lock().await.remove(&mac);
-                            let cap = self.config.effective_max_sessions().saturating_mul(4);
-                            if self.backoffs.len() >= cap && !self.backoffs.contains_key(&mac) {
+                            let cap = self
+                                .config
+                                .effective_max_sessions()
+                                .saturating_mul(4)
+                                .max(1);
+                            if !self.backoffs.contains_key(&mac) {
                                 let static_keys = self.static_peers.read().await;
-                                self.backoffs.retain(|k, b| {
-                                    static_keys.contains_key(k) || b.remaining(now).is_some()
-                                });
+                                let dynamic_count = self
+                                    .backoffs
+                                    .keys()
+                                    .filter(|k| !static_keys.contains_key(*k))
+                                    .count();
+                                if dynamic_count >= cap {
+                                    self.backoffs.retain(|k, b| {
+                                        static_keys.contains_key(k) || b.remaining(now).is_some()
+                                    });
+                                    let remaining_dynamic = self
+                                        .backoffs
+                                        .keys()
+                                        .filter(|k| !static_keys.contains_key(*k))
+                                        .count();
+                                    if remaining_dynamic >= cap
+                                        && let Some(evict_key) = self
+                                            .backoffs
+                                            .iter()
+                                            .filter(|(k, _)| !static_keys.contains_key(*k))
+                                            .min_by_key(|(_, b)| b.next_allowed_at)
+                                            .map(|(k, _)| k.clone())
+                                    {
+                                        self.backoffs.remove(&evict_key);
+                                    }
+                                }
                             }
                         }
                         self.backoffs
@@ -819,5 +966,238 @@ impl Driver {
             self.dial_locks.lock().await.remove(norm);
             self.backoffs.remove(norm);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hardy_bpa::async_trait;
+    use hardy_bpa::cla::{ClaAddress, Result as BpaResult, TransferOutcome};
+    use hardy_bpa::stream::{Receiver, Segment};
+    use hardy_bpv7::bundle::Id;
+
+    struct NoopSink;
+
+    #[async_trait]
+    impl Sink for NoopSink {
+        async fn unregister(&self) {}
+        async fn dispatch(
+            &self,
+            _peer: Option<&NodeId>,
+            _peer_addr: Option<&ClaAddress>,
+            _bundle: &mut dyn Receiver<Segment>,
+        ) -> BpaResult<Acceptance> {
+            Ok(Acceptance::Accepted)
+        }
+        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> BpaResult<bool> {
+            Ok(true)
+        }
+        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> BpaResult<bool> {
+            Ok(true)
+        }
+        async fn transfer_outcome(
+            &self,
+            _bundle_id: &Id,
+            _outcome: TransferOutcome,
+        ) -> BpaResult<()> {
+            Ok(())
+        }
+    }
+
+    struct BlockingDialTransport;
+
+    #[async_trait]
+    impl BluetoothTransport for BlockingDialTransport {
+        async fn start(&self, _cfg: &Config) -> Result<mpsc::Receiver<InboundConnection>> {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        }
+        async fn stop(&self) {}
+        async fn connect_peer(&self, _mac: &str, _cfg: &Config) -> Result<BtBoxStream> {
+            std::future::pending().await
+        }
+    }
+
+    fn make_driver(cfg: Config) -> Driver {
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (tel_tx, _tel_rx) = watch::channel(DriverSnapshot::default());
+        Driver::new(
+            cfg,
+            2048,
+            Arc::new(NoopSink),
+            Arc::new(TaskPool::new()),
+            Arc::new(BlockingDialTransport),
+            cmd_tx,
+            cmd_rx,
+            tel_tx,
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_dial_pending_forwards_bounded() {
+        let cfg = Config {
+            max_pending_forwards_per_dial: 2,
+            ..Config::default()
+        };
+        let mut driver = make_driver(cfg);
+        let mac = "AA:BB:CC:DD:EE:01".to_string();
+
+        let mut receivers = Vec::new();
+        for i in 0..4u8 {
+            let (tx, rx) = oneshot::channel();
+            driver
+                .handle_command(DriverCommand::ForwardBundle {
+                    mac: mac.clone(),
+                    data: Bytes::from(vec![i]),
+                    reply: tx,
+                })
+                .await;
+            receivers.push(rx);
+        }
+
+        let dial = driver.in_flight_dials.get(&mac).expect("in-flight dial");
+        assert_eq!(dial.pending_forwards.len(), 2);
+
+        // 3rd and 4th forwards must have been immediately rejected with NoNeighbour.
+        for overflow_rx in receivers.drain(2..) {
+            let res = overflow_rx
+                .await
+                .expect("reply sent")
+                .expect("ok NoNeighbour");
+            assert!(matches!(res, ForwardBundleResult::NoNeighbour));
+        }
+
+        driver.cancel_in_flight_dials();
+        driver.tasks.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_backoffs_strictly_bounded_under_rapid_failures() {
+        let cfg = Config {
+            max_sessions: 2, // dynamic backoff cap = 2 * 4 = 8
+            ..Config::default()
+        };
+        let mut driver = make_driver(cfg);
+        let generation = driver.dial_generation.load(Ordering::Acquire);
+
+        for i in 0..25u8 {
+            let mac = format!("00:11:22:33:44:{i:02X}");
+            driver
+                .handle_command(DriverCommand::DialFinished {
+                    mac,
+                    generation,
+                    node_id: None,
+                    result: Err(Error::Bluetooth("dial failed".to_string())),
+                })
+                .await;
+            assert!(driver.backoffs.len() <= 8);
+        }
+        assert_eq!(driver.backoffs.len(), 8);
+        assert!(driver.dial_locks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_on_peer_hello_enforces_static_pin_and_locks_after_first_hello() {
+        struct RecordingSink {
+            added: std::sync::Mutex<Vec<(ClaAddress, Vec<NodeId>)>>,
+        }
+        #[async_trait]
+        impl Sink for RecordingSink {
+            async fn unregister(&self) {}
+            async fn dispatch(
+                &self,
+                _peer: Option<&NodeId>,
+                _peer_addr: Option<&ClaAddress>,
+                _bundle: &mut dyn Receiver<Segment>,
+            ) -> BpaResult<Acceptance> {
+                Ok(Acceptance::Accepted)
+            }
+            async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> BpaResult<bool> {
+                self.added
+                    .lock()
+                    .unwrap()
+                    .push((cla_addr, node_ids.to_vec()));
+                Ok(true)
+            }
+            async fn remove_peer(&self, _cla_addr: &ClaAddress) -> BpaResult<bool> {
+                Ok(true)
+            }
+            async fn transfer_outcome(
+                &self,
+                _bundle_id: &Id,
+                _outcome: TransferOutcome,
+            ) -> BpaResult<()> {
+                Ok(())
+            }
+        }
+
+        let phone_nid: NodeId = "dtn://phone/".parse().expect("valid eid");
+        let gateway_nid: NodeId = "dtn://gateway/".parse().expect("valid eid");
+        let mac = "AA:BB:CC:DD:EE:10".to_string();
+
+        // 1. Pinned static peer rejects mismatched FRAME_HELLO
+        let sink = Arc::new(RecordingSink {
+            added: std::sync::Mutex::new(Vec::new()),
+        });
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let peer_nodes = Arc::new(RwLock::new(HashMap::from([(
+            mac.clone(),
+            phone_nid.clone(),
+        )])));
+        let static_peers = Arc::new(RwLock::new(HashMap::from([(
+            mac.clone(),
+            PeerEntry {
+                mac: mac.clone(),
+                node_id: Some(phone_nid.clone()),
+                enabled: true,
+            },
+        )])));
+        let handler = PeerSessionHandler {
+            mac: mac.clone(),
+            session_id: 1,
+            sink: Arc::clone(&sink) as Arc<dyn Sink>,
+            cmd_tx: cmd_tx.clone(),
+            peer_nodes: Arc::clone(&peer_nodes),
+            static_peers,
+            pinned_node_id: None,
+            hello_locked: AtomicBool::new(false),
+        };
+        handler
+            .on_peer_hello(Some("dtn://gateway/".to_string()), 2048)
+            .await;
+        assert_eq!(peer_nodes.read().await.get(&mac), Some(&phone_nid));
+        assert!(sink.added.lock().unwrap().is_empty());
+
+        // 2. Unpinned dynamic peer locks NodeId after first FRAME_HELLO
+        let dyn_mac = "AA:BB:CC:DD:EE:20".to_string();
+        let dyn_sink = Arc::new(RecordingSink {
+            added: std::sync::Mutex::new(Vec::new()),
+        });
+        let dyn_peer_nodes = Arc::new(RwLock::new(HashMap::new()));
+        let dyn_handler = PeerSessionHandler {
+            mac: dyn_mac.clone(),
+            session_id: 2,
+            sink: Arc::clone(&dyn_sink) as Arc<dyn Sink>,
+            cmd_tx,
+            peer_nodes: Arc::clone(&dyn_peer_nodes),
+            static_peers: Arc::new(RwLock::new(HashMap::new())),
+            pinned_node_id: None,
+            hello_locked: AtomicBool::new(false),
+        };
+        dyn_handler
+            .on_peer_hello(Some("dtn://phone/".to_string()), 2048)
+            .await;
+        assert_eq!(dyn_peer_nodes.read().await.get(&dyn_mac), Some(&phone_nid));
+        assert_eq!(dyn_sink.added.lock().unwrap().len(), 1);
+
+        // Second FRAME_HELLO attempting to switch to dtn://gateway/ must be ignored
+        dyn_handler
+            .on_peer_hello(Some("dtn://gateway/".to_string()), 2048)
+            .await;
+        assert_eq!(dyn_peer_nodes.read().await.get(&dyn_mac), Some(&phone_nid));
+        let added = dyn_sink.added.lock().unwrap();
+        assert!(!added.iter().any(|(_, nids)| nids.contains(&gateway_nid)));
     }
 }

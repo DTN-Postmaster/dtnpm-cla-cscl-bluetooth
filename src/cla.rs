@@ -59,6 +59,14 @@ impl BluetoothCsclCla {
         self.initial_disabled.store(disabled, Ordering::Release);
     }
 
+    /// Enables or disables accepting inbound RFCOMM connections from MAC addresses not listed
+    /// in [`Config::peers`]. Disabled by default (`false`) whenever static peers are configured.
+    #[must_use]
+    pub fn with_allow_unknown_peers(mut self, allow: bool) -> Self {
+        self.config.allow_unknown_peers = allow;
+        self
+    }
+
     /// Returns enabled static peer MAC addresses.
     #[must_use]
     pub fn enabled_peer_macs(&self) -> Vec<String> {
@@ -654,9 +662,185 @@ mod tests {
             .forward(None, &bad_addr, &test_bundle_id(), 2, &mut small)
             .await
             .expect("invalid mac returns Ok(NoNeighbour)");
+        assert!(matches!(over_res, ForwardBundleResult::NoNeighbour));
         assert!(matches!(bad_res, ForwardBundleResult::NoNeighbour));
 
         cla.on_unregister().await;
+    }
+
+    #[tokio::test]
+    async fn test_disabled_static_peer_rejected_inbound_and_hello_cannot_spoof_node_id() {
+        let disabled_mac = "AA:BB:CC:DD:EE:01";
+        let pinned_mac = "AA:BB:CC:DD:EE:02";
+        let unknown_mac = "AA:BB:CC:DD:EE:99";
+        let phone_node: NodeId = "dtn://phone/".parse().expect("valid eid");
+        let gateway_node: NodeId = "dtn://gateway/".parse().expect("valid eid");
+
+        let (inbound_tx, inbound_rx) = mpsc::channel(8);
+        let transport = Arc::new(MockTransport::new(inbound_rx, vec![]));
+
+        let cfg = Config {
+            local_node_id: Some("dtn://pc/".to_string()),
+            session_idle_close: None,
+            peers: vec![
+                PeerEntry {
+                    mac: disabled_mac.to_string(),
+                    node_id: Some("dtn://disabled/".parse().expect("valid eid")),
+                    enabled: false,
+                },
+                PeerEntry {
+                    mac: pinned_mac.to_string(),
+                    node_id: Some(phone_node.clone()),
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let cla = BluetoothCsclCla::with_transport(cfg, transport);
+        let sink = Arc::new(MockSink::new());
+        let local_node: NodeId = "dtn://pc/".parse().expect("valid eid");
+        cla.on_register(
+            Box::new(SinkForwarder(Arc::clone(&sink))),
+            &[local_node],
+            None,
+        )
+        .await;
+
+        // 1. Disabled static peer (enabled: false) must be rejected on inbound connection
+        let (cla_stream_dis, peer_stream_dis) = tokio::io::duplex(16 * 1024);
+        inbound_tx
+            .send(InboundConnection {
+                peer_mac: disabled_mac.to_string(),
+                stream: Box::new(cla_stream_dis),
+            })
+            .await
+            .expect("send disabled inbound");
+        let _dis_sess = CsclSession::start(
+            peer_stream_dis,
+            CsclSessionConfig {
+                local_node_eid: Some("dtn://disabled/".to_string()),
+                ..Default::default()
+            },
+            Arc::new(DummyPeerHandler {
+                received: Mutex::new(Vec::new()),
+            }),
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = cla.snapshot().await.expect("snapshot available");
+        assert!(
+            !snap.connected_peers.contains(&disabled_mac.to_string()),
+            "disabled static peer must be rejected inbound; connected={:?}",
+            snap.connected_peers
+        );
+
+        // 2. Unknown peer must be rejected inbound by default when static peers are configured
+        let (cla_stream_unk, _peer_stream_unk) = tokio::io::duplex(16 * 1024);
+        inbound_tx
+            .send(InboundConnection {
+                peer_mac: unknown_mac.to_string(),
+                stream: Box::new(cla_stream_unk),
+            })
+            .await
+            .expect("send unknown inbound");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = cla.snapshot().await.expect("snapshot available");
+        assert!(
+            !snap.connected_peers.contains(&unknown_mac.to_string()),
+            "unknown peer must be rejected when static peers are configured; connected={:?}",
+            snap.connected_peers
+        );
+
+        // 3. Enabled pinned peer (node_id = dtn://phone/) sending FRAME_HELLO("dtn://gateway/")
+        //    must NOT register dtn://gateway/ with the BPA sink!
+        let (cla_stream_pin, peer_stream_pin) = tokio::io::duplex(16 * 1024);
+        inbound_tx
+            .send(InboundConnection {
+                peer_mac: pinned_mac.to_string(),
+                stream: Box::new(cla_stream_pin),
+            })
+            .await
+            .expect("send pinned inbound");
+        let pin_sess = CsclSession::start(
+            peer_stream_pin,
+            CsclSessionConfig {
+                local_node_eid: Some("dtn://gateway/".to_string()),
+                ..Default::default()
+            },
+            Arc::new(DummyPeerHandler {
+                received: Mutex::new(Vec::new()),
+            }),
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let added = sink.added_peers.lock().await.clone();
+        assert!(
+            !added.iter().any(|(_, nids)| nids.contains(&gateway_node)),
+            "pinned peer sending FRAME_HELLO(\"dtn://gateway/\") must NOT register dtn://gateway/; added={added:?}"
+        );
+
+        pin_sess.close().await;
+        cla.on_unregister().await;
+
+        // 4. With explicit allow_unknown_peers=true, unknown MAC is accepted while disabled
+        //    static peer remains rejected.
+        let (inbound_tx2, inbound_rx2) = mpsc::channel(8);
+        let transport2 = Arc::new(MockTransport::new(inbound_rx2, vec![]));
+        let cfg2 = Config {
+            local_node_id: Some("dtn://pc/".to_string()),
+            session_idle_close: None,
+            peers: vec![PeerEntry {
+                mac: disabled_mac.to_string(),
+                node_id: Some("dtn://disabled/".parse().expect("valid eid")),
+                enabled: false,
+            }],
+            ..Default::default()
+        };
+        let cla2 =
+            BluetoothCsclCla::with_transport(cfg2, transport2).with_allow_unknown_peers(true);
+        let sink2 = Arc::new(MockSink::new());
+        let local_node2: NodeId = "dtn://pc/".parse().expect("valid eid");
+        cla2.on_register(
+            Box::new(SinkForwarder(Arc::clone(&sink2))),
+            &[local_node2],
+            None,
+        )
+        .await;
+
+        let (cla_dis2, _peer_dis2) = tokio::io::duplex(16 * 1024);
+        inbound_tx2
+            .send(InboundConnection {
+                peer_mac: disabled_mac.to_string(),
+                stream: Box::new(cla_dis2),
+            })
+            .await
+            .expect("send disabled inbound 2");
+
+        let (cla_unk2, peer_unk2) = tokio::io::duplex(16 * 1024);
+        inbound_tx2
+            .send(InboundConnection {
+                peer_mac: unknown_mac.to_string(),
+                stream: Box::new(cla_unk2),
+            })
+            .await
+            .expect("send unknown inbound 2");
+        let unk_sess = CsclSession::start(
+            peer_unk2,
+            CsclSessionConfig {
+                local_node_eid: Some("dtn://visitor/".to_string()),
+                ..Default::default()
+            },
+            Arc::new(DummyPeerHandler {
+                received: Mutex::new(Vec::new()),
+            }),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let snap2 = cla2.snapshot().await.expect("snapshot available");
+        assert!(!snap2.connected_peers.contains(&disabled_mac.to_string()));
+        assert!(snap2.connected_peers.contains(&unknown_mac.to_string()));
+
+        unk_sess.close().await;
+        cla2.on_unregister().await;
     }
 
     struct SinkForwarder(Arc<MockSink>);
